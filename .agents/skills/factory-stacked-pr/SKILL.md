@@ -1,6 +1,6 @@
 ---
 name: factory-stacked-pr
-description: 'Create, maintain, and land a stack of dependent pull requests, with GitHub''s `gh stack` where the host has it, else chained base branches. Covers CI that never runs because of a base-branch filter, a squash-merged parent that strands the child, and a child whose diff bloats after its parent is rebased. Triggers on "stack this PR", "stacked PR", "stack on top of", "split into dependent PRs", "PR 2 of 3", "my parent PR merged", "restack", "retarget the PR", "re-merge the parent".'
+description: 'Create, maintain, and land a stack of dependent pull requests, with GitHub''s `gh stack` where the host has it, else chained base branches. Covers CI that never runs because of a base-branch filter, a squash-merged parent (the child conflicts or revives deleted files), and a child whose diff bloats after its parent is rebased. Triggers on "stack this PR", "stacked PR", "split into dependent PRs", "PR 2 of 3", "my parent PR merged", "restack", "retarget the PR", "re-merge the parent".'
 user_invocable: true
 ---
 
@@ -79,7 +79,18 @@ gh api graphql -f query='{ repository(owner:"<org>",name:"<repo>"){ pullRequest(
 ```
 
 Fixing a wrong base afterwards is `gh pr edit <bottom> --base <trunk>`, which an auto-mode
-classifier may refuse; then the user has to run it. PR authoring (title, body, ticket, timeline) lives in
+classifier may refuse; then the user has to run it.
+
+`link`, `unstack` and `modify` can also change PRs you didn't name (one `link` marked a draft ready).
+Snapshot every PR in the stack before, read it again after, and report or undo any change outside the
+operation:
+
+```bash
+for n in <pr>...; do gh pr view $n --json number,isDraft,baseRefName,headRefOid,state; done > "$TMPDIR/stack-before.jsonl"
+```
+
+To detach the top of a stack, `gh stack unstack`, then `gh stack link --base <trunk>` the PRs you keep,
+bottom to top; check the stack's entry order and every snapshot field afterwards. PR authoring (title, body, ticket, timeline) lives in
 `factory-pr-create`; this skill owns the stack.
 
 Prefer `gh stack submit` when you want `gh stack` to own the branches too. `--auto` skips its editor
@@ -93,6 +104,10 @@ problem below, solved by one command.
 
 `gh stack merge` is all-or-nothing and cannot bypass branch protection. On a merge-queue base it
 queues instead, picks its own merge method, and the PRs may land in separate groups.
+`gh stack merge <pr-no>` lands only the contiguous prefix from the bottom through that PR. Before it, list
+from `gh stack view --json` the PRs it includes and the ones that stay open, and state both. After it,
+match the new `origin/<trunk>` head to the `headSha` of the deploy workflow's run
+(`gh run list --workflow <deploy> --branch <trunk> --json headSha,status`) before saying what deployed.
 
 ## Before you open a stacked PR: two checks
 
@@ -139,18 +154,16 @@ git worktree add <worktree-dir>/<type>/<name> -b <type>/<TICKET>-<name> origin/<
 # a local-only install: the status hook prints `factory link --to <worktree>` at the next prompt; run it before using skills there
 gh pr create --base <parent-branch> --head <type>/<name>
 
-# after the parent merges (squash case)
-git fetch origin
-git rebase --onto origin/<trunk> <old-parent-head>
+# after the parent merges (squash case): the merge-tree recipe in "After the parent moves", then
 gh pr edit <N> --base <trunk>
-git push --force-with-lease origin <type>/<name>
+git push origin <type>/<name>
 ```
 
 > **Branch names should carry the ticket key** when the work has a ticket: `<type>/<TICKET>-<name>`.
 > Tracker integrations often link off the **branch name**, not the PR title or commit messages. Renaming the branch
 > of an open PR can close it; leave a pushed branch alone and link the ticket another way.
 
-**De-risk the rebase first — it is free.** Replay the commits onto trunk in a throwaway worktree and run
+**De-risk a rebase the user approved — it is free.** Replay the commits onto trunk in a throwaway worktree and run
 the suite there before touching the real branch:
 
 ```bash
@@ -165,14 +178,30 @@ git worktree remove --force "$TMPDIR/rebase-test"
 Re-check every child when its parent is rebased, merged or force-pushed, and again after `gh stack merge`:
 
 ```bash
-gh pr view <child> --json baseRefName,changedFiles,mergeStateStatus,mergeable
+git fetch origin
+gh pr view <parent> --json state
+gh pr view <child> --json baseRefName,headRefOid,changedFiles,mergeStateStatus,mergeable
 git diff --stat origin/<trunk>...<child-branch>
 ```
 
-- **A child diff far past its own files** (a 41-file diff on a 3-file change) means the parent's new commits are not in the child's history. Merge the new parent, or `origin/<trunk>` once the parent has landed, into the child: a merge commit, not a rebase. Run the suite and push.
+- **Read the parent's `state` before choosing what to merge.** A `MERGED` parent means one merge of `origin/<trunk>` and `gh pr edit <child> --base <trunk>`; merging the parent branch first only makes a second trunk merge.
+- **A `headRefOid` that isn't your HEAD** means GitHub or another session already restacked the child. Read `git log HEAD..origin/<child>`; when it holds the restack, `git reset --keep origin/<child>` and check that instead of rebuilding.
+- **After a squash-merged parent, merge from the old parent head.** A plain `git merge origin/<trunk>` takes the wrong merge base: it replays the parent's change against its own squash, conflicts file by file, and brings back files the parent's review deleted. The old parent head is the one the child was built on (`git merge-base HEAD origin/<parent>` while that branch exists, else `stack.mjs since`). This needs no force-push:
+
+```bash
+OLD=<old parent head>
+git merge-tree --write-tree --merge-base "$OLD" origin/<trunk> HEAD > "$TMPDIR/mt"; echo "EXIT=$?"   # 1: real conflicts, listed after the tree id: resolve them before going on
+C=$(git commit-tree "$(head -1 "$TMPDIR/mt")" -p HEAD -p origin/<trunk> -m "Merge origin/<trunk> after #<parent> landed")
+node .agents/skills/factory-stacked-pr/scripts/restack-check.mjs netdiff --before "$OLD..HEAD" --after "origin/<trunk>..$C"
+git merge --ff-only "$C"   # once netdiff exits 0; then the suite, then a plain push
+```
+
+- **A rebuilt tree is unproven until `netdiff` passes**, conflicts or not: it compares the child's net diff before and after, file by file, and `resurrected` names files the rebuild adds that the child never did. A rewrite of several branches the user approved uses each PR's own old base as `OLD` and lands in one `git push --atomic` with a `--force-with-lease=refs/heads/<b>:<old sha>` per branch.
+- **A clean merge proves the text, not the code.** After any restack or parent change, run the typecheck and the affected tests on the combined tree, and report the heads checked and the results. A layer that moves typed modules fixes the imports it breaks. When the parent's review changed a shared export or token, `git grep <name> origin/<child>` for its consumers, re-measure them, and say so on the child PR if an approved surface moved. Before committing a follow-up that moves files, compare its renames with each open PR between it and trunk (`gh pr diff <N> --name-only`) and merge-tree it against the stack tip.
+- **A child diff far past its own files** (a 41-file diff on a 3-file change) means the parent's new commits are not in the child's history. Merge the new parent into the child (after a squash landing, the merge-tree above): a merge commit, not a rebase. Run the suite and push.
 - **A merge is what GitHub itself does.** Its Update branch button writes `Merge branch '<base>' into <head>` with GitHub as committer. The stack page's "Rebase stack" rewrites the child's history, so use it only with the user's yes.
-- **Where force-push is off the table**, build that merge with `git commit-tree <merged tree> -p <child head> -p <new parent head>` and fast-forward the branch to it.
-- **Every PR in the stack gets its own `mergeable` and `mergeStateStatus` read** after a split or a merge (`CONFLICTING` or `DIRTY` on a lower PR hides behind a green top one; the field values are defined in `factory-pr-ci-monitor`'s tick step 1), and `factory-pr-ci-monitor` watches all of them, not just the top.
+- **Every PR in the stack gets its own `mergeable` and `mergeStateStatus` read** after a split or a merge (`CONFLICTING` or `DIRTY` on a lower PR hides behind a green top one; the field values are defined in `factory-pr-ci-monitor`'s tick step 1), and `factory-pr-ci-monitor` watches all of them, not just the top. The stack is ready to merge only when every one reads `CLEAN`; name any other blocker from its rule (`factory-pr-ci-monitor`'s tick-rules, Merge state).
+- **Name conflict paths with `restack-check.mjs conflicts --base <ref> --head <ref>`**, read-only: `merge` is what `mergeable` reads, `rebase` the first commit a hosted rebase (Rebase stack, `gh stack rebase`) stops at, which can conflict while the merge is clean. After a parent's follow-up push, run it for the old and the new parent head against the same base, then the new parent against the child: paths in both runs are inherited, the rest the push introduced.
 
 ## One writer per branch
 
@@ -182,14 +211,16 @@ The **stack ledger** makes that line checkable. `scripts/stack.mjs` keeps one cl
 
 ```bash
 S() { node .agents/skills/factory-stacked-pr/scripts/stack.mjs "$@"; }   # a function: zsh doesn't word-split a variable
-S claim --branch <mine> --owner <tag> --base <parent> --pr <N>   # when the branch is cut; again to refresh
+S claim --branch <mine> --owner <tag> --base <parent> --pr <N> --worktree "$(git rev-parse --show-toplevel)"   # when the branch is cut; again to refresh
 S peers --branch <mine>                 # the parent's owner and every child based on mine
-S guard --branch <b> --owner <tag>      # before a commit or push: exit 1 when someone else owns it
+S guard --branch <b> --owner <tag> [--rewrite]   # before a commit or push: exit 1 when someone else owns it
 S event --branch <mine> --owner <tag> pushed --head <sha>    # after a push; merging --method squash before landing
 S since --branch <parent> --seen <sha>  # what the parent did since the head you last merged
 ```
 
-The owner tag is whatever finds the session again: a conductor's slug, or `hc:<terminal>`. A refused claim means another session owns the branch: ask the user before `--takeover --why`. Git refs, not the log, say whether the parent moved; the log says who moved it and what's coming.
+The owner tag is whatever finds the session again: a conductor's state `slug` (its short name without the hash matches too), or `hc:<terminal>`. A refused claim means another session owns the branch: ask the user before `--takeover --why`. Git refs, not the log, say whether the parent moved; the log says who moved it and what's coming.
+
+**A pushed branch changes by merge**: trunk or the parent merged in, the base moved with `gh pr edit --base`. A rebase, amend or force-push is the user's to approve (or run), and never while another PR stacks on the branch: read `gh pr list --base <branch>` (another author's PR isn't in the ledger) and `S peers` first. In Claude Code, `scripts/guard-push.mjs` runs `guard` on every `git push` from the push's worktree, `--rewrite` on a force-push, and refuses what the ledger forbids.
 
 ## Shared checkout: stage what you mean
 
@@ -216,8 +247,8 @@ Merge order: #557 → this. Retarget toward `<trunk>` once #557 lands.
 
 - **"Force-pushing stales the review threads."** It did not. After a rebase + `--force-with-lease`, all
   four inline threads survived with `outdated=false` and their replies intact. Do not choose the worse
-  git strategy to protect threads that are not actually at risk — and never choose merge over rebase on
-  a squash-merged parent, where merge is strictly worse.
+  git strategy to protect threads that are not actually at risk. On a squash-merged parent a plain
+  merge of trunk is strictly worse than a rebase; the merge-tree from the old parent head (After the parent moves) is not.
 - **"`gh pr checks` exiting non-zero means a check failed."** Exit code 8 means *not all passing yet*,
   which includes pending. Read the rows, not the exit code.
 - **Never `cmd | tail` and then read `$?`** — that reports the pipe's status. Capture the exit code

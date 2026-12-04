@@ -13,14 +13,16 @@
 //   intake-revision --state <file>
 //   intake-check --state <file> filing|work
 //   launch --state <file> <phase|conductor> [--task text] [--what words] [--model id] [--effort level] [--run] [--timing]
-//                                                 (start + the session to open it in; --run opens it)
+//          [--require check ...]                  (start + the session to open it in; --run opens it)
+//                                                 --require: a check the run's pass must record as passed
 //                                                 --what: a few words naming the run ("fix page-view reset");
 //                                                 the session's name where the launcher shows it
 //   receipt --state <file> <phase|conductor> --run-number <n>
 //   end    --state <file> <phase> --notes <file|-> [--run-number <n>]  (validates the notes, applies their handoff; measures the
 //                                                 run from its session log, see usage.mjs)
 //   kill   --state <file> <phase> --why <text>    (the conductor's notes for a phase it stopped)
-//   wait   --state <file> <phase> --run-number <n> [--seconds <n>]
+//   wait   --state <file> <phase> --run-number <n> [--seconds <n>]   (1–600, default 300; exits 3 while the run is
+//                                                 open, 4 when its session sits idle or errored without ending it)
 //   live   --state <file> [--tag <tag>]           (tags of this ticket's phase sessions still open)
 //   context [--window <tokens>]                 (this session's latest measured input budget)
 //   status --state <file>
@@ -36,10 +38,12 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { validate } from '../../factory-context/scripts/validate.mjs';
-import { launchFor, afterLaunch, closeSession, liveTags, pickLauncher, pickAgent, sessionAgent, sh } from '../../factory-reflect/scripts/candidates.mjs';
+import { launchFor, afterLaunch, closeSession, liveTags, sessionStatus, pickLauncher, pickAgent, sessionAgent, sh } from '../../factory-reflect/scripts/candidates.mjs';
 import { contextBudget, measure, readSessionReceipt } from './usage.mjs';
 import { intakeBlocker, scopeRevision, workBlocker } from './intake.mjs';
-import { compareReceipt, sessionOptions } from './session.mjs';
+import { compareReceipt, sessionOptions, sessionPath } from './session.mjs';
+import { branchBlocker, passBlocker, pushedBlocker, reviewBlocker, reviewStale } from './handoff.mjs';
+import { missingInstall } from '../../factory-dev-slot/scripts/preflight.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SKILL = dirname(HERE);
@@ -182,11 +186,11 @@ function runDescription(state, phase, what) {
     what: desc, title: desc || `${label(state)} · ${phase}${n > 1 ? ` ${n}` : ''}` };
 }
 
-function recordStart(file, state, run, at, { settings, launcher } = {}) {
+function recordStart(file, state, run, at, { settings, launcher, require } = {}) {
   const { phase } = run;
   const runs = (state.phases[phase] ??= { runs: [] }).runs;
   runs.push({ n: run.n, started: at, tag: run.tag, role: run.role, ...(run.what && { what: run.what }),
-    ...(settings && { settings }), ...(launcher && { launcher }) });
+    ...(settings && { settings }), ...(launcher && { launcher }), ...(require?.length && { require }) });
   if (phase !== 'conductor') {
     state.phase = phase;
     state.blocked = null;
@@ -195,6 +199,9 @@ function recordStart(file, state, run, at, { settings, launcher } = {}) {
   return run;
 }
 
+// macOS ships BSD tools: they cost phases silent no-op edits and polls that never ended.
+const SHELL = ' Shell: on macOS there is no `timeout` and BSD `sed -i` needs a suffix argument; edit files with your edit tool or node, and cap every poll loop with a count.';
+
 // The prompt a phase session starts with. A recipe skill's phases/<phase>.md replaces the default.
 export function phasePrompt(state, phase, file, n, task) {
   const recipe = state.recipe && join(state.worktree, '.agents', 'skills', state.recipe, 'phases', `${phase}.md`);
@@ -202,7 +209,7 @@ export function phasePrompt(state, phase, file, n, task) {
   const path = recipe && existsSync(recipe) ? recipe : own;
   if (!existsSync(path)) fail(`no prompt for phase ${phase} (looked in ${[recipe, own].filter(Boolean).join(', ')})`);
   const entry = state.feature_entry ? ` Feature map entry: ${state.feature_entry}.` : '';
-  return { path, prompt: `Read ${path} and follow it. State file: ${file}. Phase run: ${n}.${entry}${task ? ` Task: ${task}` : ''}` };
+  return { path, prompt: `Read ${path} and follow it.${SHELL} State file: ${file}. Phase run: ${n}.${entry}${task ? ` Task: ${task}` : ''}` };
 }
 
 // The repo's adapters, raw so a `sessionLauncher: null` survives. A linked worktree without its own
@@ -227,9 +234,33 @@ function launcherSetup(state, env) {
   return { launcher: pickLauncher(repoAdapters, machine), agent: pickAgent(machine, { repoAdapters: selected, env }), skillsDirs };
 }
 
+// A phase's commands run `.agents/skills/...` in the ticket's worktree, and a new worktree of a local
+// install has none until `factory link`. Fail before the session starts instead of in its first command.
+function missingSkills(worktree, env) {
+  if (existsSync(join(worktree, '.agents', 'skills', 'factory-conductor', 'SKILL.md'))) return null;
+  const core = readJson(join(factoryHome(env), 'installs.json'), {}).sources?.core;
+  const cli = core && join(core, '..', '..', 'bin', 'factory.mjs');
+  const link = `${cli && existsSync(cli) ? `node ${sh(cli)}` : 'factory'} link --to ${sh(worktree)}`;
+  return `${worktree} has no factory skills in .agents/skills: run \`${link}\`, then launch again`;
+}
+
+// What a phase would trip on first in a fresh worktree but can fix itself: dependencies not installed yet.
+function launchWarning(worktree) {
+  const install = missingInstall(worktree);
+  return install ? `no node_modules in ${worktree}: the phase runs \`${install}\` before building` : null;
+}
+
+// A Claude session started without --model inherits the shell's CLAUDE_CODE_SUBAGENT_MODEL: every phase of one
+// ticket ran on it unnoticed. Name it so the conductor passes --model or accepts it.
+function inheritedModel(agent, options, env) {
+  const inherited = env.CLAUDE_CODE_SUBAGENT_MODEL;
+  if (agent.name !== 'claude' || options.requested.model || !inherited) return null;
+  return `CLAUDE_CODE_SUBAGENT_MODEL=${inherited} is set, so this session may run on ${inherited}: pass --model to choose`;
+}
+
 // Start a phase run and say how to open it: in its own launcher session (a terminal tab named by --what,
 // such as "CI on #1029", else "<ticket> · <phase>") when the machine has a launcher, else as a subagent of the conductor.
-export function launch(file, phase, { task, what, model, effort, run = false, timing = false, env = process.env } = {}) {
+export function launch(file, phase, { task, what, model, effort, require = [], run = false, timing = false, env = process.env } = {}) {
   let started = performance.now();
   const timing_ms = {};
   const mark = (stage) => {
@@ -239,32 +270,39 @@ export function launch(file, phase, { task, what, model, effort, run = false, ti
     started = at;
   };
   const conductor = phase === 'conductor';
-  const { r, path, prompt, launcher, skillsDirs, l, manual } = edit(file, (state) => {
+  const { r, path, prompt, launcher, skillsDirs, l, manual, warning } = edit(file, (state) => {
     checkStart(state, phase);
+    const unlinked = missingSkills(state.worktree, env);
+    if (unlinked) fail(unlinked);
     const at = now();
     const { launcher, agent, skillsDirs } = launcherSetup(state, env);
-    let options;
-    try { options = sessionOptions({ agent, selection: state.session, conductor, model, effort, env }); }
-    catch (error) { fail(error.message); }
+    let options, path;
+    try {
+      options = sessionOptions({ agent, selection: state.session, conductor, model, effort, env });
+      path = sessionPath(state.worktree, { env });
+    } catch (error) { fail(error.message); }
     const runInfo = runDescription(state, phase, what);
     const { n, role, what: description, title, tag } = runInfo;
     const base = conductor
       ? { path: join(SKILL, 'SKILL.md'), prompt: `Read ${join(SKILL, 'SKILL.md')} and adopt this conductor state: ${file}. Conductor session: ${n}. Check status and live sessions before dispatching.${task ? ` Task: ${task}` : ''}` }
       : phasePrompt(state, phase, file, n, task);
+    if (require.length) base.prompt += ` Required checks: ${require.map((c) => JSON.stringify(c)).join('; ')}. Record each in the notes' checks.`;
     const explicit = conductor || options.argv.length > 0 || Boolean(state.session?.harness && state.session.harness !== sessionAgent(env));
     const prompt = explicit || launcher
       ? `${base.prompt} At startup run \`node ${sh(join(HERE, 'state.mjs'))} receipt --state ${sh(file)} ${phase} --run-number ${n}\`. Report a settings mismatch before proceeding.`
       : base.prompt;
     const l = launchFor({ launcher, skillsDirs, repo: state.worktree, prompt, agent: explicit ? { ...agent, configured: true } : agent,
-      tag, title, role, what: description, agentArgs: options.argv, requireAgentArgs: true, parent: env.HC_TERMINAL_ID });
+      tag, title, role, what: description, agentArgs: options.argv, requireAgentArgs: true, parent: env.HC_TERMINAL_ID,
+      agentEnv: process.platform === 'win32' ? {} : { PATH: path } });
     const freshSession = l.via !== 'print' || explicit;
     if (freshSession) state.session = { ...state.session, harness: agent.name };
     const r = recordStart(file, state, runInfo, at, {
-      settings: freshSession ? options.requested : undefined, launcher: l.via !== 'print' ? launcher : undefined });
-    return { r, path: base.path, prompt: freshSession ? prompt : base.prompt, launcher, skillsDirs, l, manual: explicit };
+      settings: freshSession ? options.requested : undefined, launcher: l.via !== 'print' ? launcher : undefined, require });
+    return { r, path: base.path, prompt: freshSession ? prompt : base.prompt, launcher, skillsDirs, l, manual: explicit,
+      warning: [launchWarning(state.worktree), inheritedModel(agent, options, env)].filter(Boolean).join('; ') || null };
   });
   mark('prepare');
-  const result = { ...r, via: l.via, prompt, promptFile: path, ...(timing ? { timing_ms } : {}) };
+  const result = { ...r, via: l.via, prompt, promptFile: path, ...(warning ? { warning } : {}), ...(timing ? { timing_ms } : {}) };
   if (l.via === 'print') return { ...result, via: manual ? 'manual' : 'subagent',
     ...(manual ? { command: l.command } : {}), ...(l.note ? { note: l.note } : {}) };
   const out = { ...result, command: l.command };
@@ -294,9 +332,12 @@ function exactRun(state, phase, n) {
   return run;
 }
 
+// A run whose session reported other settings than the launch asked for says so in its handoff.
 function handoff(phase, run, cleanup) {
   return { phase, n: run.n, outcome: run.outcome, notes: run.notes,
-    ...(run.missing_handoff ? { missing_handoff: true } : {}), ...(cleanup ? { cleanup } : {}) };
+    ...(run.missing_handoff ? { missing_handoff: true } : {}), ...(cleanup ? { cleanup } : {}),
+    ...(run.receipt?.status === 'mismatch' ? { settings_mismatch: Object.fromEntries(run.receipt.mismatched
+      .map((k) => [k, { requested: run.settings[k], effective: run.receipt.effective[k] }])) } : {}) };
 }
 
 export function receipt(file, phase, n, env = process.env) {
@@ -311,11 +352,17 @@ export function receipt(file, phase, n, env = process.env) {
   });
 }
 
-export async function waitForRun(file, phase, n, { seconds = 300, env = process.env } = {}) {
+// While the run is open, wait asks the launcher about its session every checkMs and at the deadline. A session
+// that exited is a missing handoff. One that sits finished (done or idle) or errored without ending its run is
+// reported at once instead of after the whole wait. A run still open prints `waiting`, never an `outcome`.
+const STALLED = ['done', 'idle', 'error'];
+export async function waitForRun(file, phase, n, { seconds = 300, env = process.env, checkMs = 10000, graceMs = 60000 } = {}) {
   if (!Number.isSafeInteger(n) || n < 1) fail('wait needs a positive --run-number');
-  if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 600) fail('--seconds must be 1–600');
+  if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 600) fail('--seconds must be 1–600; for longer, repeat wait while it exits 3');
   if (!PHASES.includes(phase)) fail('wait needs a phase');
   const deadline = performance.now() + seconds * 1000;
+  let nextCheck = performance.now() + checkMs;
+  const waiting = (liveness, extra) => ({ phase, n, waiting: true, ...(liveness ? { liveness } : {}), ...extra });
   let adapter;
   for (;;) {
     const state = load(file);
@@ -323,28 +370,33 @@ export async function waitForRun(file, phase, n, { seconds = 300, env = process.
     if (run.launcher && !adapter) adapter = { launcher: run.launcher, skillsDirs: launcherSetup(state, env).skillsDirs, tag: run.tag };
     const remaining = deadline - performance.now();
     if (run.ended) {
-      const cleanup = adapter && run.outcome !== 'killed' && run.notes && existsSync(run.notes) ? closeSession(adapter) : null;
+      // Every handed-off outcome closes, a conductor kill too; a missing handoff stays open for inspection.
+      const cleanup = adapter && !run.missing_handoff && run.notes && existsSync(run.notes) ? closeSession(adapter) : null;
       if (cleanup !== 'busy' || remaining <= 0) return handoff(phase, run, cleanup);
-    } else if (remaining <= 0) {
-      if (!adapter) return { phase, n, outcome: 'waiting' };
-      const tags = liveTags(adapter);
-      if (tags === null) return { phase, n, outcome: 'waiting', liveness: 'unknown' };
-      if (tags.length) return { phase, n, outcome: 'waiting', liveness: 'live' };
-      try {
-        const exited = edit(file, (current) => {
-          const exact = exactRun(current, phase, n);
-          if (exact.ended) return false;
-          const why = `Missing handoff: ${exact.tag} exited before saving phase notes`;
-          exact.missing_handoff = true;
-          recordEnd(file, current, phase, killedNotes(phase, why), now(), { n });
-          return true;
-        });
-        if (exited) return handoff(phase, exactRun(load(file), phase, n));
-        continue;
-      } catch (error) {
-        if (!(error instanceof StateBusy)) throw error;
-        return { phase, n, outcome: 'waiting', liveness: 'exited' };
-      }
+    } else if (remaining <= 0 || performance.now() >= nextCheck) {
+      nextCheck = performance.now() + checkMs;
+      const tags = adapter ? liveTags(adapter) : null;
+      if (tags?.length) {
+        const status = Date.now() - Date.parse(run.started) >= graceMs ? sessionStatus(adapter) : null;
+        if (STALLED.includes(status)) return waiting('idle', { status });
+        if (remaining <= 0) return waiting('live');
+      } else if (tags) {
+        try {
+          const exited = edit(file, (current) => {
+            const exact = exactRun(current, phase, n);
+            if (exact.ended) return false;
+            const why = `Missing handoff: ${exact.tag} exited before saving phase notes`;
+            exact.missing_handoff = true;
+            recordEnd(file, current, phase, killedNotes(phase, why), now(), { n });
+            return true;
+          });
+          if (exited) return handoff(phase, exactRun(load(file), phase, n));
+          continue;
+        } catch (error) {
+          if (!(error instanceof StateBusy)) throw error;
+          if (remaining <= 0) return waiting('exited');
+        }
+      } else if (remaining <= 0) return waiting(adapter ? 'unknown' : undefined);
     }
     await delay(Math.min(1000, Math.max(0, remaining)));
   }
@@ -378,6 +430,10 @@ function recordEnd(file, state, phase, notes, at, { env = {}, n } = {}) {
   if (notes.outcome === 'blocked' && !notes.question) fail('a blocked phase names its question');
   const run = state.phases[phase]?.runs.find((r) => !r.ended && (n === undefined || r.n === n));
   if (!run) fail(`no open ${phase} run to end`);
+  const unproven = passBlocker(state, phase, notes, run);
+  if (unproven) fail(`pass refused: ${unproven}`);
+  const forged = reviewBlocker(state, phase, notes) ?? branchBlocker(state, phase, notes) ?? pushedBlocker(state, phase, notes);
+  if (forged) fail(`handoff refused: ${forged}`);
   if (phase === 'intake' && notes.outcome === 'pass' && Object.hasOwn(state, 'intake')) {
     const next = { ...state, ...notes.handoff };
     const blocker = intakeBlocker(next, 'completion');
@@ -397,15 +453,22 @@ function recordEnd(file, state, phase, notes, at, { env = {}, n } = {}) {
   const { findings, ...rest } = notes.handoff || {};
   Object.assign(state, rest);
   if (findings) state.findings = mergeFindings(state.findings, findings);
+  const unreviewed = reviewStale(state);
+  if (unreviewed) state.reviewed_range = null;
   state.phase = null;
   state.blocked = notes.outcome === 'blocked' ? { phase, question: notes.question } : null;
   save(file, state);
-  return { phase, n: run.n, outcome: notes.outcome, notes: notesFile, status: status(state) };
+  return { phase, n: run.n, outcome: notes.outcome, notes: notesFile, ...(unreviewed && { reviewed_range: 'reset: head_sha no longer contains it' }), status: status(state) };
 }
 
-export function kill(file, phase, why, at) {
+// The conductor stopped the run, so its owned session closes now if idle; `busy` means wait for that run again.
+export function kill(file, phase, why, at, env = process.env) {
   if (!why) fail('kill needs --why: the reason is the lesson');
-  return end(file, phase, killedNotes(phase, why), at);
+  const out = end(file, phase, killedNotes(phase, why), at);
+  const state = load(file);
+  const run = exactRun(state, phase, out.n);
+  if (!run.launcher) return out;
+  return { ...out, cleanup: closeSession({ launcher: run.launcher, skillsDirs: launcherSetup(state, env).skillsDirs, tag: run.tag }) };
 }
 
 const killedNotes = (phase, why) => ({ phase, outcome: 'killed', summary: `stopped by the conductor: ${why}`, friction: [why] });
@@ -463,7 +526,7 @@ function args(argv) {
   const o = { _: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a.startsWith('--')) { const k = a.slice(2); const v = argv[i + 1]; if (v === undefined || v.startsWith('--')) o[k] = true; else { o[k] = v; i++; } }
+    if (a.startsWith('--')) { const k = a.slice(2); const v = argv[i + 1]; if (v === undefined || v.startsWith('--')) o[k] = true; else { o[k] = k === 'require' ? [...(o[k] ?? []), v] : v; i++; } }
     else o._.push(a);
   }
   return o;
@@ -495,7 +558,9 @@ export function main(argv, env = process.env) {
     }
     case 'set': return { status: status(set(need(), o._)) };
     case 'start': return start(need(), o._[0], now(), { what: o.what });
-    case 'launch': return launch(need(), o._[0], { task: o.task, what: o.what, model: o.model, effort: o.effort, run: !!o.run, timing: !!o.timing, env });
+    case 'launch':
+      if (o.require === true) fail('--require needs a check');
+      return launch(need(), o._[0], { task: o.task, what: o.what, model: o.model, effort: o.effort, require: o.require, run: !!o.run, timing: !!o.timing, env });
     case 'receipt': {
       const n = Number(o['run-number']);
       if (o['run-number'] === true || !Number.isSafeInteger(n) || n < 1) fail('receipt needs a positive --run-number');
@@ -511,7 +576,7 @@ export function main(argv, env = process.env) {
       if (o['run-number'] === true || (n !== undefined && (!Number.isSafeInteger(n) || n < 1))) fail('--run-number must be positive');
       return end(need(), o._[0], notes, now(), { env, n });
     }
-    case 'kill': return kill(need(), o._[0], o.why);
+    case 'kill': return kill(need(), o._[0], o.why, now(), env);
     case 'live': return live(need(), env, o.tag);
     case 'context': {
       const window = o.window === undefined ? undefined : Number(o.window);
@@ -530,6 +595,8 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
   try {
     const out = await main(process.argv.slice(2));
     console.log(typeof out === 'string' ? out : JSON.stringify(out, null, 2));
+    // wait: 3 while the run is open, so `until S wait ...; do [ $? -eq 3 ] || break; done` waits past 600s; 4 for a stalled session.
+    if (out?.waiting) process.exitCode = out.liveness === 'idle' ? 4 : 3;
   } catch (e) {
     if (!(e instanceof StateError)) throw e;
     console.error(JSON.stringify({ error: 'conductor', message: e.message }));

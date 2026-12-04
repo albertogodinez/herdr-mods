@@ -4,7 +4,9 @@
 //
 //   node check-pr-body.mjs <body.md>
 //   node check-pr-body.mjs --pr <N> [--repo <owner/repo>]   # reads the live body with gh
-//   add --visual for a style or layout change: the body must also carry an image, not only a video.
+//   add --visual for a style or layout change: the body must also carry an image, not only a video, and show Before and
+//   After each in its own image with alt text, under a Before/After heading or table header cell (a stitched composite
+//   fails; a build-compare-grid image whose alt names its Before/After grid counts).
 //   With --pr it turns on by itself when the PR changes a UI file (src/** minus tests and stories, or a docs
 //   .mdx page) unless the body has a line "No visual change: <reason>".
 //
@@ -15,6 +17,9 @@
 // Stale recording: a body with a video must say which commit it was recorded at, on a line
 // `Recorded at \`<sha>\``. With --pr, if that commit is not the PR head and a UI file or a dependency
 // (package.json, a lockfile) changed since, it warns.
+// With --pr, a recorded commit that is not in the head's history (amended, rebased away, never pushed) fails.
+// --takes 'a.take.json,b.take.json' (record-flow's capture manifests) fails a take recorded on a tree with uncommitted
+// changes unless a Recorded at line says "uncommitted".
 // Warnings print on stderr as "!" and never change the exit code.
 //
 // Verified at: a body with a `## Verification` section must say which commit the checks ran on, on a line
@@ -22,6 +27,9 @@
 //
 // Canary pin: with --pr, a package.json line the PR adds with a `-canary.` version fails unless the PR is a
 // draft and the body has a `Blocked on <source PR>` line.
+//
+// Stack link: with --pr, a PR whose base is not the trunk fails when it is in no gh stack, unless the body names its
+// base PR and has a line "No stack link: <reason>" (GitHub stacks are linear: a parent's second child can't join).
 //
 // Template checklist: with --pr (or --template <file>), each checkbox item in the body must be one of the repo's
 // `.github/pull_request_template.md` items as written. A template item with text added after it fails; an item the
@@ -31,7 +39,8 @@
 // commit sha in backticks that isn't a link.
 //
 // Body shape (warnings): a claim that the PR "doesn't touch X" or "only gates Y" with no `git diff` over the merge base
-// in the body; numbered items, takes or steps that are not strictly increasing; a body past the word ceiling; and, with
+// in the body; numbered items, takes or steps that are not strictly increasing; a body past the word ceiling; more than three linked commits outside the
+// Recorded at / Verified at stamps; and, with
 // a template, headings out of the template's order. Re-run the check after every `gh pr edit --body-file`.
 //
 // Evidence (warnings): a video inside a collapsed <details>, and a Before/After section with no Prompt:/Route:/Steps: line.
@@ -83,18 +92,18 @@ function readPr(rawArgv) {
   const argv = rawArgv.filter((arg) => arg !== '--visual');
   const pr = argv.indexOf('--pr');
   if (pr === -1) {
-    const files = argv.filter((arg, i) => !arg.startsWith('--') && !['--template', '--ui-paths', '--repo'].includes(argv[i - 1]));
+    const files = argv.filter((arg, i) => !arg.startsWith('--') && !['--template', '--ui-paths', '--repo', '--takes'].includes(argv[i - 1]));
     if (files.length !== 1) usage('pass one body file, or --pr');
     return { body: readFileSync(files[0], 'utf8') };
   }
   const number = argv[pr + 1];
   if (!/^\d+$/.test(number ?? '')) usage('--pr needs a number');
-  const args = ['pr', 'view', number, '--json', 'body,headRefOid,isDraft'];
+  const args = ['pr', 'view', number, '--json', 'body,headRefOid,isDraft,baseRefName'];
   const repo = flag(argv, '--repo');
   if (repo) args.push('--repo', repo);
   try {
-    const { body, headRefOid, isDraft } = JSON.parse(execFileSync('gh', args, { encoding: 'utf8' }));
-    return { body, head: headRefOid, isDraft, number, repo };
+    const { body, headRefOid, isDraft, baseRefName } = JSON.parse(execFileSync('gh', args, { encoding: 'utf8' }));
+    return { body, head: headRefOid, isDraft, number, repo, base: baseRefName };
   } catch (error) {
     console.error(`check-pr-body: gh pr view failed: ${error.message}`);
     process.exit(2);
@@ -107,6 +116,10 @@ function compareFiles(repo) {
     const out = execFileSync('gh', ['api', `repos/${repo}/compare/${sha}...${head}`, '--paginate', '-q', '.files[].filename'], { encoding: 'utf8' });
     return out.split('\n').filter(Boolean);
   };
+}
+
+function compareStatus(repo) {
+  return (sha, head) => execFileSync('gh', ['api', `repos/${repo}/compare/${sha}...${head}`, '-q', '.status'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
 function prFiles(repo, number) {
@@ -157,6 +170,35 @@ export function recordingWarnings(body, { head, compare, isUi = DEFAULT_UI } = {
     if (ui.length) out.push(`recording is of ${sha} but the PR head is ${head.slice(0, 8)}; ${ui.length} UI file${ui.length === 1 ? '' : 's'} changed since: ${ui.slice(0, 5).join(', ')}${ui.length > 5 ? `, and ${ui.length - 5} more` : ''}. Re-record, or say in the body what changed`);
   }
   return out;
+}
+
+// A recording of a commit the head doesn't contain (an amended, rebased-away or never-pushed commit) shows a build the
+// PR can't produce. status(sha, head) is GitHub's compare status: "ahead" or "identical" means sha is in head's history.
+export function historyFindings(body, { head, status } = {}) {
+  const problems = [];
+  const warnings = [];
+  if (!head || !status || !VIDEO.test(body)) return { problems, warnings };
+  for (const sha of recordedShas(body)) {
+    if (head.toLowerCase().startsWith(sha)) continue;
+    let state;
+    try {
+      state = status(sha, head);
+    } catch (error) {
+      const first = String(error.message).split('\n')[0];
+      if (/\b404\b|no commit found|not found/i.test(first)) problems.push(`recorded at ${sha}, which the remote doesn't have (${first}); the video shows a build no pushed commit has. Push it, or re-record at the head`);
+      else warnings.push(`recorded at ${sha}; could not check that it is in the PR head's history (${first})`);
+      continue;
+    }
+    if (!['ahead', 'identical'].includes(state)) problems.push(`recorded at ${sha}, which is not in the PR head ${head.slice(0, 8)}'s history (${state}): the video shows a build the PR doesn't contain. Re-record at the head`);
+  }
+  return { problems, warnings };
+}
+
+// A take from record-flow (<take>.take.json) recorded on a tree with uncommitted changes shows what the PR alone doesn't
+// produce; its Recorded at line has to say so.
+export function takeFindings(body, takes = []) {
+  const labelled = /\brecorded at\b[^\n]*\buncommitted\b/i.test(body);
+  return takes.filter((take) => take.appDirty && !labelled).map((take) => `${take.file} was recorded on ${String(take.appSha).slice(0, 8)} plus uncommitted changes (${(take.appDirtyFiles ?? []).slice(0, 3).join(', ')}): the PR alone doesn't produce what it shows. Commit them, or say so on the line: "Recorded at \`<sha>\` plus uncommitted <what>, not in this PR"`);
 }
 
 export function verifiedShas(body) {
@@ -293,6 +335,8 @@ export function numberingWarnings(body) {
 }
 
 const WORD_CEILING = 450;
+const COMMIT_LINK_CEILING = 3;
+const COMMIT_LINK = /\/commits?\/([0-9a-f]{7,40})\b/gi;
 const HEADING_LINE = /^(#{2,4})\s+(.*\S)\s*$/;
 const headingKey = (text) => text.toLowerCase().replace(/[^a-z0-9 ]+/g, '').replace(/\s+/g, ' ').trim();
 
@@ -312,6 +356,8 @@ export function shapeWarnings(body, template) {
   const out = [];
   const words = wordCount(body);
   if (words > WORD_CEILING) out.push(`the body is ${words} words of prose (ceiling ${WORD_CEILING}); a reviewer reads it in one pass. Cut what the diff, the table or the screenshots already say, and keep the template's sections`);
+  const linked = new Set(body.split('\n').filter((line) => !/\b(?:recorded|verified) at\b/i.test(line)).flatMap((line) => [...line.matchAll(COMMIT_LINK)].map((match) => match[1].slice(0, 7).toLowerCase())));
+  if (linked.size > COMMIT_LINK_CEILING) out.push(`the body links ${linked.size} commits (ceiling ${COMMIT_LINK_CEILING}); the PR's commit list already has them. Keep a link only where the body's argument needs that one commit`);
   if (template) {
     const order = template.split('\n').map((line) => HEADING_LINE.exec(line)?.[2]).filter(Boolean).map(headingKey);
     let at = -1;
@@ -358,12 +404,79 @@ export function canaryFindings(body, { patches = '', isDraft } = {}) {
   return out;
 }
 
+const IMAGE_TAG = /!\[([^\]]*)\]\(https?:\/\/[^)\s]*\)|<img\b[^>]*>/gi;
+const STITCHED = /\b(?:side[- ]by[- ]side|stitched|composite|montage)\b/i;
+const STATE_CELL = (state) => new RegExp(`^\\**\\s*${state}\\b`, 'i');
+const altOf = (tag) => tag.startsWith('!') ? /^!\[([^\]]*)\]/.exec(tag)[1] : (/\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(tag)?.slice(1).find((x) => x !== undefined) ?? '');
+const cells = (row) => row.trim().replace(/^\||\|$/g, '').split('|').map((cell) => cell.trim());
+
+// A reviewer has to tell which screenshot is which state: each state in its own image, under its own heading or header
+// cell, with alt text. A stitched composite with unlabelled panels doesn't say; a build-compare-grid image labels its columns.
+export function visualFindings(body) {
+  const out = [];
+  const lines = body.split('\n');
+  const shown = { before: false, after: false };
+  let state = null;
+  let fenced = false;
+  lines.forEach((line, index) => {
+    if (/^\s*```/.test(line)) fenced = !fenced;
+    if (fenced) return;
+    const where = `line ${index + 1}: ${line.trim().slice(0, 100)}`;
+    if (BEFORE_AFTER_HEADING.test(line)) state = /before/i.test(line.replace(/^[\s#*]+/, '').slice(0, 6)) ? 'before' : 'after';
+    else if (/^#{1,6}\s/.test(line)) state = null;
+    for (const [tag] of line.matchAll(IMAGE_TAG)) {
+      const alt = altOf(tag).trim();
+      if (!alt) out.push(`image has no alt text; name its state and surface, e.g. ![after, Brand A header](…). ${where}`);
+      if (STITCHED.test(alt)) out.push(`image is a stitched composite ("${STITCHED.exec(alt)[0]}"): a reviewer can't tell which panel is which. Attach each state as its own image under its Before/After heading or header cell. ${where}`);
+      if (/\bbefore\b/i.test(alt) && /\bafter\b/i.test(alt) && /\bgrid\b/i.test(alt)) shown.before = shown.after = true;
+      if (state && !line.trim().startsWith('|')) shown[state] = true;
+    }
+  });
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].trim().startsWith('|') || (i > 0 && lines[i - 1].trim().startsWith('|'))) continue;
+    const header = cells(lines[i]);
+    header.forEach((cell) => {
+      if (/\bbefore\b/i.test(cell) && /\bafter\b/i.test(cell)) out.push(`table header cell "${cell}" names both states; give Before and After a header cell each, one image per cell. line ${i + 1}`);
+    });
+    const before = header.findIndex((cell) => STATE_CELL('before').test(cell) && !/\bafter\b/i.test(cell));
+    const after = header.findIndex((cell) => STATE_CELL('after').test(cell) && !/\bbefore\b/i.test(cell));
+    for (let j = i + 1; j < lines.length && lines[j].trim().startsWith('|'); j++) {
+      const row = cells(lines[j]);
+      if (before !== -1 && IMAGE.test(row[before] ?? '')) shown.before = true;
+      if (after !== -1 && IMAGE.test(row[after] ?? '')) shown.after = true;
+    }
+  }
+  if (IMAGE.test(body) && !(shown.before && shown.after)) out.push(`visual change but no labelled before/after pair${shown.before || shown.after ? ` (only ${shown.before ? 'Before' : 'After'} has an image)` : ''}: put each state's image under a "Before (main)" and an "After (this PR)" heading, or in a table with a Before and an After header cell`);
+  return out;
+}
+
+const NO_STACK_LINK =/^\s*(?:[-*]\s*)?\**no stack link\**:\s*\S/im;
+
+// A base branch other than the trunk is not a stack until gh stack link joins them. GitHub stacks are linear, so a second
+// child of one parent can't join: the body then names its base PR and says why on a "No stack link:" line.
+export function stackFindings(body, { base, trunk, stack, basePr } = {}) {
+  if (!base || !trunk || base === trunk || stack !== null) return [];
+  if (NO_STACK_LINK.test(body) && (!basePr || new RegExp(`#${basePr}\\b`).test(body))) return [];
+  return [`the PR is based on ${base}${basePr ? ` (#${basePr})` : ''}, not ${trunk}, but is in no stack: run gh stack link --base ${trunk} <bottom> … <this PR> (factory-pr-create §4). When it can't join (GitHub stacks are linear, so a parent's second child can't), name the base PR${basePr ? ` #${basePr}` : ''} in the body and add a line "No stack link: <reason>"`];
+}
+
+// The PR's stack from GraphQL (null when it is in none), the trunk, and the PR whose head is the base branch.
+function stackContext(slug, number, base) {
+  const [owner, name] = slug.split('/');
+  const query = `{ repository(owner:"${owner}",name:"${name}"){ pullRequest(number:${number}){ stack { number } } } }`;
+  const stack = JSON.parse(execFileSync('gh', ['api', 'graphql', '-f', `query=${query}`, '-q', '.data.repository.pullRequest.stack'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim() || 'null');
+  const trunk = execFileSync('gh', ['api', `repos/${slug}`, '-q', '.default_branch'], { encoding: 'utf8' }).trim();
+  const basePr = Number(execFileSync('gh', ['pr', 'list', '--repo', slug, '--head', base, '--state', 'all', '--json', 'number', '-q', '.[0].number'], { encoding: 'utf8' }).trim()) || undefined;
+  return { stack, trunk, basePr };
+}
+
 export function findings(body, { visual = false } = {}) {
   const hasUpload = UPLOADED.test(body);
   const out = [];
   if (visual && !IMAGE.test(body)) {
     out.push('visual change but the body has no image: attach before/after screenshots on every brand (a video alone does not count)');
   }
+  if (visual) out.push(...visualFindings(body));
   const lines = body.split('\n');
   lines.forEach((line, index) => {
     if (!IMAGE.test(line) || line.trim().startsWith('|')) return;
@@ -392,7 +505,7 @@ export function findings(body, { visual = false } = {}) {
 
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   const argv = process.argv.slice(2);
-  const { body, head, isDraft, number, repo } = readPr(argv);
+  const { body, head, isDraft, number, repo, base } = readPr(argv);
   const uiPaths = flag(argv, '--ui-paths');
   const isUi = uiPaths ? globToTest(uiPaths.split(',').map((glob) => glob.trim()).filter(Boolean)) : DEFAULT_UI;
   let slug = repo;
@@ -416,11 +529,23 @@ if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToP
   const problems = findings(body, { visual });
   const compare = head && slug ? compareFiles(slug) : undefined;
   problems.push(...verificationFindings(body, { head, compare }));
+  const history = historyFindings(body, { head, status: head && slug ? compareStatus(slug) : undefined });
+  problems.push(...history.problems);
+  for (const warning of history.warnings) console.error(`! ${warning}`);
+  const takes = (flag(argv, '--takes') ?? '').split(',').filter(Boolean).map((file) => ({ file, ...JSON.parse(readFileSync(file, 'utf8')) }));
+  problems.push(...takeFindings(body, takes));
   if (number && slug) {
     try {
       problems.push(...canaryFindings(body, { patches: packagePatches(slug, number), isDraft }));
     } catch (error) {
       console.error(`! could not read the PR's package.json changes, so the canary-pin check did not run (${String(error.message).split('\n')[0]})`);
+    }
+    if (base) {
+      try {
+        problems.push(...stackFindings(body, { base, ...stackContext(slug, number, base) }));
+      } catch (error) {
+        console.error(`! could not read the PR's stack, so the stack-link check did not run (${String(error.message).split('\n')[0]}). On a host without stacks, say so on a "No stack link: <reason>" line`);
+      }
     }
   }
   const templateFile = flag(argv, '--template');
