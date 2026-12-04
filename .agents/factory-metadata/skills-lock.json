@@ -302,8 +302,8 @@
       "sourceType": "local",
       "bundle": "core",
       "skillPath": "bundles/core/factory-tool-sync/SKILL.md",
-      "sourceRev": "632e525",
-      "computedHash": "e8f4441d5e922283abbb44418be2e92ef03f2905ca921f997c40284e7f182036"
+      "sourceRev": "d36da95",
+      "computedHash": "b90ddcdb6b926442194743868ba3b736da0d5b16edb13af6855039eeadac1ee8"
     },
     "factory-teardown": {
       "source": "factory-core",
