@@ -166,8 +166,8 @@
       "sourceType": "local",
       "bundle": "core",
       "skillPath": "bundles/core/factory-feature-map/SKILL.md",
-      "sourceRev": "cbf248c",
-      "computedHash": "c0e8535b762ef558b0bf29ba8c5fed6282016868f4bea83f25a134c2e641b6cf"
+      "sourceRev": "e5e4dca",
+      "computedHash": "4a7e44bbf8110434b9d1b31b26b6e0ba455aabb7fa0a38c0b4505c29ec82e3cb"
     },
     "factory-formal-verify": {
       "source": "factory-core",
