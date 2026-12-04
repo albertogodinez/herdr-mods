@@ -238,8 +238,8 @@
       "sourceType": "local",
       "bundle": "core",
       "skillPath": "bundles/core/factory-record-flow/SKILL.md",
-      "sourceRev": "7bf902f",
-      "computedHash": "2cce41e54c5033dcb6be500720c5e2efaaa12d1cb9c5d32efdcb80ff239896eb"
+      "sourceRev": "632e525",
+      "computedHash": "0b698bc34cd7e80875a9cb9b7f3d958e594db8e7575091fd3a7f20fb50705ed1"
     },
     "factory-reflect": {
       "source": "factory-core",
@@ -302,8 +302,8 @@
       "sourceType": "local",
       "bundle": "core",
       "skillPath": "bundles/core/factory-tool-sync/SKILL.md",
-      "sourceRev": "70f5331",
-      "computedHash": "5082760a255d3fc3f5590711822c9e6d2574f75e9d5b34c087d786cab3011cd6"
+      "sourceRev": "632e525",
+      "computedHash": "e8f4441d5e922283abbb44418be2e92ef03f2905ca921f997c40284e7f182036"
     },
     "factory-teardown": {
       "source": "factory-core",
