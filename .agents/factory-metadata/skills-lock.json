@@ -46,8 +46,8 @@
       "sourceType": "local",
       "bundle": "core",
       "skillPath": "bundles/core/statechart/SKILL.md",
-      "sourceRev": "e9615f9",
-      "computedHash": "0b963e2e6e7eb27fb0a9b4772011ad1054d0471cf9b2ba7b47f9152b128259bb"
+      "sourceRev": "2b49e86",
+      "computedHash": "cbe5ed59f6dd0ca6108a35bdd2c9467288d3ce20150aa6304249f41afc6b53ba"
     },
     "wait-what": {
       "source": "factory-core",
