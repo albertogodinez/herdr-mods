@@ -286,8 +286,8 @@
       "sourceType": "local",
       "bundle": "core",
       "skillPath": "bundles/core/factory-second-opinion/SKILL.md",
-      "sourceRev": "7bf902f",
-      "computedHash": "244d11dff7ea5f4470682686644ee3636b16d483e8c34e858a7e7912b4dcde1e"
+      "sourceRev": "a01413a",
+      "computedHash": "033e50b2b49c3a865c1a345dbe3b24f7b79f67411143f79a0ca0bbca80e4f25c"
     },
     "factory-stacked-pr": {
       "source": "factory-core",
