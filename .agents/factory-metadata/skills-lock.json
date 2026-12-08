@@ -166,8 +166,8 @@
       "sourceType": "local",
       "bundle": "core",
       "skillPath": "bundles/core/factory-feature-map/SKILL.md",
-      "sourceRev": "5aafda9",
-      "computedHash": "c8ac260fe5f2d14c1dc13ac21e9b6b144d28179a5227b29f63948dac0dabec93"
+      "sourceRev": "79ce00f",
+      "computedHash": "a2bd9b1b00a91cd4d669f8a4e5fbe8d72f2ae5bb59c0035a192f8706af8886e7"
     },
     "factory-formal-verify": {
       "source": "factory-core",
@@ -206,8 +206,8 @@
       "sourceType": "local",
       "bundle": "core",
       "skillPath": "bundles/core/factory-pr-comment/SKILL.md",
-      "sourceRev": "bab1351",
-      "computedHash": "f5a15f3cf870838353012f776e4c34b8f7a57be4c34e48ffa0ffd164add4300d"
+      "sourceRev": "79ce00f",
+      "computedHash": "379057a29c898aef1963505e6413212e4a95048dbcbf495f905922848891385d"
     },
     "factory-pr-create": {
       "source": "factory-core",
@@ -326,8 +326,8 @@
       "sourceType": "local",
       "bundle": "core",
       "skillPath": "bundles/core/factory-conductor/SKILL.md",
-      "sourceRev": "5aafda9",
-      "computedHash": "212809628f1d18d987db205ffabce2edcd085fa0c9fed665b65ac92645b8e78b"
+      "sourceRev": "79ce00f",
+      "computedHash": "c3e79e692aede54209b79571249d3582e0b1095ad1e61090eb04981a4959ee97"
     }
   },
   "mode": "commit",
