@@ -9,8 +9,9 @@ export function tabName(tab, allPanes, labelsOf) {
   }
   const program = lead?.program;
   const raw = lead?.title ?? '';
-  const live = raw.replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, '').replace(/^\[ [!.] \] /, '').trim();
-  const path = /^[~/]|^[A-Za-z]:\\/.test(raw.replace(/^[^\p{L}\p{N}~/]+/u, ''));
+  // Agents set a topic title ("✳ Fix login"); Codex appends " | <branch>". Slash commands stay; paths don't.
+  const live = raw.replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}~/]+/u, '').replace(/^\[ [!.] \] /, '').split(' | ')[0].trim();
+  const path = /^~(?:\/|$)|^\/(?:\S*\/|$)|^[A-Za-z]:\\/.test(live);
   if (live && !path && !live.includes('@') && live !== lead?.terminal && live !== program?.name && live.toLowerCase() !== program?.key) return live;
   return /^(?:tb)?\d+$/.test(tab.name) ? program?.name ?? 'Terminal' : tab.name;
 }
