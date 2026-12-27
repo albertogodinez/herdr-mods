@@ -75,8 +75,40 @@ def sync_layouts(changed):
             os.remove(os.path.join(dst, n)); changed.append(f"- layouts/{n}")
     for n in want:
         s, d = os.path.join(src, n), os.path.join(dst, n)
+        if n.endswith(".json"):
+            with open(s, encoding="utf-8") as source:
+                text = source.read()
+            if '"my-tabs-dock-split"' in text:
+                try:
+                    root = json.loads(text)
+                except ValueError:
+                    continue  # Herdr may be saving the layout.
+                if remove_tab_dock(root):
+                    text = json.dumps(root, indent=2, ensure_ascii=False) + "\n"
+                    current = None
+                    if os.path.exists(d):
+                        with open(d, encoding="utf-8") as previous:
+                            current = previous.read()
+                    if current != text:
+                        with open(d, "w", encoding="utf-8") as output:
+                            output.write(text)
+                        changed.append(f"+ layouts/{n}")
+                    continue
         if not os.path.exists(d) or not filecmp.cmp(s, d, shallow=False):
             shutil.copy2(s, d); changed.append(f"+ layouts/{n}")
+
+
+def remove_tab_dock(node):
+    """Keep the live terminal address and its temporary split out of the shared layout."""
+    for index, child in enumerate(node.get("children", [])):
+        if child.get("id") == "my-tabs-dock-split":
+            main = next((item for item in child.get("children", []) if item.get("id") == "main"), None)
+            if main:
+                node["children"][index] = main
+                return True
+        elif remove_tab_dock(child):
+            return True
+    return False
 
 
 def sync_keys(changed):

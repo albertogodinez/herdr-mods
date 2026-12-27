@@ -1,16 +1,8 @@
 import { tabName } from "./tab-name.js";
+import { contains, dockTarget, DOCK_HEADER, DOCK_TERMINAL, find, layoutWithDock } from "./tab-dock.js";
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, panes, terminals, run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand } from "herdr";
-
-function find(node, id) {
-  if (node?.id === id) return node;
-  for (const child of node?.children ?? []) {
-    const found = find(child, id);
-    if (found) return found;
-  }
-  return null;
-}
+import { spaces, panes, terminals, run, openOverlay, closeOverlay, theme, window, shared, setShared, layout, settings, nextCommand, props, checking } from "herdr";
 
 // Where a panel menu opens: clear of the pointer, just under what was clicked (the bar or a
 // button), like the terminal's menu. Event coordinates are window coordinates, as `at` is.
@@ -18,6 +10,9 @@ const menuAt = (e) => e.bounds ? { x: e.position.x + 2, y: e.bounds.y + e.bounds
 
 export default class Tabs extends View {
   init(_props, cx) {
+    if (props()?.dockHeader || props()?.dockPreview) return;
+    this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
+    if (checking()) return;
     // ctrl-tab / ctrl-shift-tab (keys.json) arrive here: open the switcher, or step it if open.
     cx.spawn(async (cx) => {
       for (;;) {
@@ -25,7 +20,6 @@ export default class Tabs extends View {
         if (c === "switch-next" || c === "switch-prev") this.switcher(c === "switch-next" ? 1 : -1);
       }
     });
-    this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
   }
 
   // The side panel is remembered per space: switching shows that space's choice
@@ -85,11 +79,27 @@ export default class Tabs extends View {
   dragMove(e, cx) {
     const d = this.drag;
     if (!d) return;
+    if (e.pressed_button !== "left") {
+      this.drag = null;
+      this.showDockPreview(null);
+      cx.notify();
+      return;
+    }
     if (!d.active) {
-      if (Math.abs(e.position.x - d.startX) < 4) return;
+      if (Math.hypot(e.position.x - d.startX, e.position.y - d.startY) < 4) return;
       d.active = true;
     }
-    const { order, widths, gap } = this.groups[d.group], w = widths[d.id], others = order.filter(id => id !== d.id);
+    const { order, widths, gap } = this.groups[d.group];
+    const target = d.terminal ? dockTarget(layout(), e.bounds, this.viewport, e.position, d.scale) : null;
+    d.edge = target?.edge;
+    this.showDockPreview(target);
+    if (!contains(e.bounds, e.position) || !order.every(id => widths[id] > 0) || !order.includes(d.id)) {
+      d.preview = order;
+      d.ghostLeft = d.startLeft;
+      cx.notify();
+      return;
+    }
+    const w = widths[d.id], others = order.filter(id => id !== d.id);
     const total = order.reduce((n, id) => n + widths[id], 0) + gap * (order.length - 1);
     d.ghostLeft = Math.max(0, Math.min(total - w, d.startLeft + (e.position.x - d.startX) / d.scale));
     // The slot whose center is nearest the ghost's center.
@@ -104,25 +114,90 @@ export default class Tabs extends View {
     cx.notify();
   }
 
-  // Release: a drag drops where its slot is; a press that never moved is a click.
-  // Leaving the tab bar mid-drag drops it there too, so nothing is left hanging.
-  dragEnd(released, cx) {
+  dragEnd(e, cx) {
     const d = this.drag;
     if (!d) return;
     this.drag = null;
+    this.showDockPreview(null);
+    cx.notify();
+    const inBar = contains(e.bounds, e.position);
     if (d.group === "tab") {
-      if (d.active) { const index = d.preview.indexOf(d.id) + 1; if (index !== this.groups.tab.order.indexOf(d.id) + 1) run("tab.move", { id: d.id, index }); }
-      else if (released) run("tab.select", { id: d.id });
-    } else if (d.active) setShared("my-tabs.panelOrder", d.preview);
-    else if (released) {
+      const space = spaces().find(s => s.active);
+      if (space?.id !== d.space || !space.tabs.some(tab => tab.id === d.id)) return;
+      if (!d.active && inBar) run("tab.select", { id: d.id });
+      if (d.active && inBar) {
+        const index = d.preview.indexOf(d.id) + 1;
+        if (index > 0 && index !== this.groups.tab.order.indexOf(d.id) + 1) run("tab.move", { id: d.id, index });
+      }
+      if (d.active && !inBar && d.terminal && d.terminal === this.dockableTerminal(space, d.id)) {
+        const root = layout();
+        const target = dockTarget(root, e.bounds, this.viewport, e.position, d.scale);
+        const next = target && layoutWithDock(root, { edge: target.edge, tab: d.id, space: d.space, terminal: d.terminal });
+        if (next) {
+          if (space.tabs.some(tab => tab.active && tab.id === d.id)) {
+            const otherTabs = space.tabs.filter(tab => tab.id !== d.id);
+            const mru = shared("tab-switcher.mru") ?? [];
+            const nextTab = mru.find(id => otherTabs.some(tab => tab.id === id)) ?? otherTabs[0].id;
+            run("tab.select", { id: nextTab });
+          }
+          run("layout.set", { layout: next });
+        }
+      }
+    } else if (d.active && inBar) setShared("my-tabs.panelOrder", d.preview);
+    else if (!d.active && inBar) {
       const root = layout(), panel = find(root, "panel"), body = find(root, "panel-body");
       if (panel && !panel.hidden && body?.active === d.id) run("layout.hide", { id: "panel" });
       else { run("layout.select", { stack: "panel-body", child: d.id }); run("layout.show", { id: "panel" }); }
     }
-    cx.notify();
+  }
+
+  dockableTerminal(space, id) {
+    if (!space?.tabs.some(tab => tab.id !== id)) return null;
+    const source = panes().filter(pane => pane.tab === id);
+    return source.length === 1 ? source[0].terminal : null;
+  }
+
+  showDockPreview(target) {
+    const zoom = settings().zoom || 1;
+    const key = target && [target.x, target.y, target.width, target.height, zoom].join(":");
+    if (key === (this.preview?.key ?? null)) return;
+    if (this.preview) closeOverlay(this.preview.id);
+    this.preview = null;
+    if (!target) return;
+    const id = openOverlay({
+      kind: "window", frame: "none", mod: "my-tabs", props: { dockPreview: true },
+      at: { x: target.x, y: target.y }, width: target.width / zoom, height: target.height / zoom,
+    });
+    this.preview = { key, id };
+  }
+
+  renderDockPreview() {
+    const { accent } = theme();
+    return div().id("dock-preview").size_full().relative().rounded(10).border(2).border_color(accent)
+      .overflow_hidden().child(div().absolute().inset_0().rounded(8).bg(accent).opacity(0.08));
+  }
+
+  undock(root = layout()) {
+    const next = layoutWithDock(root);
+    if (next) run("layout.set", { layout: next });
+  }
+
+  renderDockHeader(tabId, spaceId) {
+    const t = theme();
+    const tab = spaces().find(space => space.id === spaceId)?.tabs.find(tab => tab.id === tabId);
+    const name = tab && tabName(tab, panes(), new Map(terminals().map(k => [k.address, k.labels])));
+    return h_flex().size_full().px(10).gap(8).items_center().bg(t.chrome).text_size(12).text_color(t.foreground)
+      .child(div().flex_1().min_w(0).truncate().child(name || "Docked terminal"))
+      .child(div().id("undock-tab").tooltip("Undock terminal").cursor_pointer().text_color(t.dim)
+        .hover(s => s.text_color(t.foreground))
+        .on_click(() => this.undock())
+        .child(svg("mods/pane/close.svg").size(12)));
   }
 
   render() {
+    const role = props();
+    if (role?.dockHeader) return this.renderDockHeader(role.tab, role.space);
+    if (role?.dockPreview) return this.renderDockPreview();
     this.trackRecent();
     try { this.viewport = globalThis.window.viewport_size(); } catch {}
     const t = theme();
@@ -150,16 +225,20 @@ export default class Tabs extends View {
           .on_size_change((size, cx) => { const w = size.width / (settings().zoom || 1); if (!slot && Math.abs((widths[id] ?? 0) - w) > 0.5) { widths[id] = w; cx.notify(); } })
           .on_mouse_down("left", (e, cx) => {
             cx.stop_propagation();
-            if (group === "tab" && e.click_count === 2) { this.drag = null; run("tab.rename", { id }); return; }
+            if (group === "tab" && e.click_count === 2) { this.drag = null; this.showDockPreview(null); run("tab.rename", { id }); return; }
             // Pointer units can differ from layout units (app zoom): the pressed item's event
             // width against its measured width gives the ratio.
             const scale = e.bounds?.width && widths[id] ? e.bounds.width / widths[id] : 1;
-            this.drag = { group, id, scale, startX: e.position.x, startLeft: lefts(order, widths, GAP)[id] ?? 0, active: false };
+            this.drag = {
+              group, id, scale, space: space?.id, terminal: group === "tab" ? this.dockableTerminal(space, id) : null,
+              startX: e.position.x, startY: e.position.y, startLeft: lefts(order, widths, GAP)[id] ?? 0, active: false,
+            };
           });
         return measured ? el.absolute().top(0).left(at[id]).transition("left", SLIDE) : el;
       };
       const ghost = mine && measured
-        ? face(mine.id, true).id(`${group}-ghost`).absolute().top(0).left(mine.ghostLeft).opacity(0.85).bg(t.raised).border_color(t.input).shadow_md().cursor_grabbing()
+        ? face(mine.id, true).id(`${group}-ghost`).absolute().top(0).left(mine.ghostLeft).opacity(0.85).bg(t.raised)
+          .border_color(mine.edge ? t.accent : t.input).shadow_md().cursor_grabbing()
         : null;
       return h_flex().id(`${group}-group`).flex_none().items_center().gap(GAP)
         .when(measured, el => el.relative().w(total).h(h))
@@ -180,12 +259,18 @@ export default class Tabs extends View {
         .when(!ghost, el => el.hover(s => s.bg(t.hover)))
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
         .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
-        .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))
+        .child(div().max_w(170).truncate().child(ghost && drag?.edge ? `Dock ${drag.edge}` : c.zoomed ? `${name} Z` : name))
         .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
         .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))
         .when(c.active && !ghost, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
     };
     const root = layout(), sidebar = find(root, "sidebar"), w = window();
+    const dock = find(root, DOCK_HEADER)?.content?.props;
+    if (dock && space && (dock.space !== space.id
+      || shown.some(tab => tab.active && tab.id === dock.tab)
+      || this.dockableTerminal(space, dock.tab) !== find(root, DOCK_TERMINAL)?.content?.terminal)) {
+      this.undock(root);
+    }
     // Old saved rails and a dragged-narrow sidebar can be smaller than the window buttons.
     const lightsPadding = w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && root?.traffic_lights
       ? Math.max(10, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
@@ -208,11 +293,10 @@ export default class Tabs extends View {
         .child(svg(icon).size(14)).child(label);
     };
     const panelGroup = sortable("panel", order, 26, panelFace);
-    return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
+    return h_flex().id("my-tabs-bar").size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_down("right", (e) => { openOverlay({ mod: "panel-menu", kind: "popup", width: 200, at: menuAt(e), props: {} }); })
-      .on_mouse_move((e, cx) => this.dragMove(e, cx))
-      .on_mouse_up("left", (_e, cx) => this.dragEnd(true, cx))
-      .on_hover((hovered, cx) => { if (!hovered) this.dragEnd(false, cx); })
+      .on_window_mouse_move((e, cx) => this.dragMove(e, cx))
+      .on_window_mouse_up("left", (e, cx) => this.dragEnd(e, cx))
       .on_scroll_wheel(e => { if (Math.abs(e.delta.y) >= 1) run(e.delta.y > 0 ? "tab.prev" : "tab.next"); })
       .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().child(sortable("tab", shown.map(c => c.id), 29, tabFace)))
       .child(button("tab-new", "+", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 })))

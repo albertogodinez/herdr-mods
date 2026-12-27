@@ -19,6 +19,8 @@ Herdr's main layout with a third right-hand panel, **Skills**, next to Files and
 
 ## How it behaves
 
+- Drag a tab with one terminal off the tab bar. A rounded outline shows which half of the terminal area it will fill. Release near the left, right, top, or bottom edge to dock it there. Dragging the selected tab brings up another tab in the same space beside it. The dock header’s close button removes the split and leaves the session running in its tab. Selecting the docked tab or switching spaces also removes the split.
+
 - **Skills data** follows the focused pane (falling back to the focused pane's terminal, then the agent an agent block shows; it keeps the last one while focus is on a panel). It refreshes every 4 s and reads only the part of the transcript added since the last read. A new session id under the same process (`/clear`, resume) starts the list over.
 - **Click** a skill row: expand or collapse it.
 - **Click** a panel button: open that panel, or hide the panel when it's already the open one. Which panel is open is remembered per space (the shipped `tabs` behaviour).
@@ -50,7 +52,7 @@ Herdr's main layout with a third right-hand panel, **Skills**, next to Files and
 - `focused().terminal` can be null while a pane is focused; fall back to `panes().find(p => p.pane === focused().pane)?.terminal`.
 - Don't match transcript text with a plain search: tool outputs can quote the `Base directory for this skill:` marker. Parse each JSON line and check `type` and `isMeta`.
 - The transcript layout is Claude Code's (checked against 2.1.317), not a public contract; a format change shows as an empty list, not an error.
-- `on_mouse_move` fires only while the tab bar is hovered, so a release outside it is never seen; the drag ends (and drops) when the pointer leaves the bar.
+- Tab drags use `on_window_mouse_move` and `on_window_mouse_up` so the tab bar can see movement and release over terminals. The split uses `layout.set` with a block displaying the original terminal address. Sync removes that temporary split from the shared layout file.
 - `at` is in window pixels, but an overlay's `width` / `height` are multiplied by the app zoom: centre with `(viewport - size * settings().zoom) / 2`. `at: "center"` is not accepted (no overlay opens).
 - A transcript's end can be mostly tool results (screenshots are large); read back until enough `"type":"tool_use"` markers are in view, counting that exact marker, since results mention `tool_use_id`.
 - Clipping (`truncate`, `overflow_hidden`) hides absolutely placed children too: keep a timeline dot outside the text box it labels.
