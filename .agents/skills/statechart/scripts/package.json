@@ -1,8 +1,0 @@
-{
-  "name": "@cursor-skill/statechart",
-  "private": true,
-  "type": "module",
-  "scripts": {
-    "typecheck": "tsc -p tsconfig.json"
-  }
-}

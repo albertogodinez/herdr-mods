@@ -3,6 +3,10 @@
 My Herdr layout, mods and keys, in the folder shape herdr.dev uses for a shared layout.
 `RECIPE.md` describes what's here.
 
+## Agent skills
+
+Run `npm run skills:link` in Home once to make shared skills available here. Run their commands from this checkout so they use its project settings.
+
 ## Auto-sync
 
 `scripts/sync.py` mirrors `~/.config/herdr-app` into this folder:
